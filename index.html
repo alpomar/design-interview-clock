@@ -143,11 +143,17 @@
   .calc.floating { position: fixed; z-index: 20; }
   .calc-bar { height: 24px; display: flex; align-items: center; gap: 7px; padding: 0 10px; cursor: grab; touch-action: none; }
   .calc-bar i { width: 11px; height: 11px; border-radius: 50%; background: #4a4a4d; }
+  /* The finished calculation, shown after "=". Long ones are clipped on the left. */
+  .calc-expr {
+    height: 24px; padding: 4px 14px 0; display: flex; justify-content: flex-end; overflow: hidden;
+    white-space: nowrap; font-size: 16px; color: rgba(255, 255, 255, .55);
+    font-variant-numeric: tabular-nums; cursor: grab; touch-action: none;
+  }
   .calc-display {
-    padding: 2px 14px 6px; text-align: right; font-size: 44px; font-weight: 300; line-height: 1.15;
+    padding: 0 14px 6px; text-align: right; font-size: 44px; font-weight: 300; line-height: 1.15;
     white-space: nowrap; overflow: hidden; font-variant-numeric: tabular-nums; cursor: grab; touch-action: none;
   }
-  .floating .calc-bar:active, .floating .calc-display:active { cursor: grabbing; }
+  .floating .calc-bar:active, .floating .calc-expr:active, .floating .calc-display:active { cursor: grabbing; }
   .calc-keys { display: grid; grid-template-columns: repeat(4, 1fr); gap: 1px; background: #1c1c1e; }
   .calc-keys button {
     all: unset; height: 46px; display: grid; place-items: center; cursor: pointer;
@@ -206,6 +212,7 @@
 
   <div class="calc" id="calc">
     <div class="calc-bar" id="calcBar" title="Drag to move · double-click to put back"><i></i><i></i><i></i></div>
+    <div class="calc-expr" id="calcExpr" title="Drag to move · double-click to put back"></div>
     <div class="calc-display" id="calcDisplay" title="Drag to move · double-click to put back">0</div>
     <div class="calc-keys" id="calcKeys">
       <button class="fn" data-k="clear">AC</button>
@@ -345,14 +352,15 @@
     for (let i = 0; i < cfg.phases.length; i++) {
       if (cfg.phases[i].dur > 0 && elapsed < cfg.phases[i].end) return i;
     }
-    return STEPS.length; // overtime
+    return STEPS.length; // time's up
   }
 
   function render() {
-    const elapsed = elapsedMs();
+    // The clock never goes past the length of the interview.
+    const elapsed = Math.min(elapsedMs(), cfg.totalMs);
     const idx = currentPhase(elapsed);
     const over = idx >= STEPS.length;
-    const name = over ? 'Overtime' : STEPS[idx].name;
+    const name = over ? "Time's up" : STEPS[idx].name;
 
     segEls.forEach((seg, i) => {
       seg.classList.toggle('done', i < idx);
@@ -372,21 +380,23 @@
     marker.style.left = pos;
 
     document.title = started
-      ? `${elapsedMin(elapsed)} min · ${name}${running ? '' : ' (paused)'}`
+      ? `${elapsedMin(elapsed)} min · ${name}${running || over ? '' : ' (paused)'}`
       : 'System Design Timer';
 
     if (started && idx !== lastPhase) {
-      if (lastPhase !== -1 && running) onPhaseChange(name);
+      if (lastPhase !== -1 && running) onPhaseChange(over ? name : `Move on to: ${name}`);
       lastPhase = idx;
     }
+
+    if (running && over) finish();
   }
 
-  function onPhaseChange(name) {
+  function onPhaseChange(msg) {
     const card = $('mainCard');
     card.classList.remove('flash');
     void card.offsetWidth; // restart animation
     card.classList.add('flash');
-    toast(`Move on to: ${name}`);
+    toast(msg);
   }
 
   // ---------- Controls ----------
@@ -413,6 +423,16 @@
     render();
   }
 
+  // At the end of the interview the timer stops for good, holding the total.
+  function finish() {
+    banked = cfg.totalMs;
+    running = false;
+    clearInterval(tickTimer);
+    startBtn.textContent = 'Done';
+    startBtn.disabled = true;
+    releaseWakeLock();
+  }
+
   const toggle = () => (running ? pause() : start());
 
   // The timer is mouse/touch only: a click with detail === 0 came from the
@@ -428,8 +448,10 @@
   // ---------- Calculator ----------
   // Works like the macOS basic calculator: × and ÷ bind tighter than + and −,
   // pressing an operator shows the running result, and pressing = again
-  // repeats the last operation.
+  // repeats the last operation. The display shows the calculation as it's
+  // typed ("5×30"); "=" moves it to the line above and shows the result.
   const calc = $('calc');
+  const calcExpr = $('calcExpr');
   const calcDisplay = $('calcDisplay');
   const calcKeys = [...document.querySelectorAll('#calcKeys button')];
   const clearKey = calcKeys.find((b) => b.dataset.k === 'clear');
@@ -443,6 +465,7 @@
   let fresh = false;    // value is the result of "="
   let activeOp = null;  // highlighted operator key
   let repeat = null;    // { op, operand } for repeated "="
+  let expr = '';        // the calculation "=" just worked out
 
   function evaluate(list) {
     const terms = [list[0]];
@@ -468,8 +491,14 @@
     return (neg ? '-' : '') + Number(int || '0').toLocaleString('en-US') + (frac !== undefined ? '.' + frac : '');
   }
 
+  const fmtExpr = (list) => list.map((t) => (isOp(t) ? t : fmtNum(t))).join('');
+
   function calcRender() {
-    calcDisplay.textContent = entry !== null ? fmtEntry(entry) : fmtNum(value);
+    const typing = !fresh && (tokens.length > 0 || entry !== null);
+    calcExpr.textContent = fresh ? expr : '';
+    calcDisplay.textContent = typing
+      ? fmtExpr(tokens) + (entry !== null ? fmtEntry(entry) : '')
+      : fmtNum(value);
     clearKey.textContent = entry !== null ? 'C' : 'AC';
     calcKeys.forEach((b) => b.classList.toggle('active', entry === null && b.dataset.k === activeOp));
     // Shrink long numbers to fit, like macOS does
@@ -479,6 +508,7 @@
       size -= 2;
       calcDisplay.style.fontSize = size + 'px';
     }
+    calcDisplay.scrollLeft = calcDisplay.scrollWidth; // still too long: keep the end in view
   }
 
   const currentNumber = () => (entry !== null ? Number(entry) : value);
@@ -509,11 +539,15 @@
     } else if (k === '=') {
       if (entry !== null) { tokens.push(Number(entry)); entry = null; }
       if (isOp(tokens[tokens.length - 1])) tokens.push(value); // "5 × =" gives 25
+      expr = '';
       if (tokens.length >= 3) {
         repeat = { op: tokens[tokens.length - 2], operand: tokens[tokens.length - 1] };
+        expr = fmtExpr(tokens);
         value = evaluate(tokens);
       } else if (repeat) {
-        value = OPS[repeat.op](tokens.length ? tokens[0] : value, repeat.operand);
+        const first = tokens.length ? tokens[0] : value;
+        expr = fmtExpr([first, repeat.op, repeat.operand]);
+        value = OPS[repeat.op](first, repeat.operand);
       } else if (tokens.length) {
         value = tokens[0];
       }
@@ -572,7 +606,7 @@
     calc.style.top = y + 'px';
   }
   let drag = null;
-  [$('calcBar'), calcDisplay].forEach((handle) => {
+  [$('calcBar'), calcExpr, calcDisplay].forEach((handle) => {
     handle.addEventListener('pointerdown', (e) => {
       const r = calc.getBoundingClientRect();
       calc.classList.add('floating');
