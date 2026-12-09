@@ -1,0 +1,647 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>System Design Timer</title>
+<style>
+  :root {
+    --bg: #f6f6f4;
+    --surface: #ffffff;
+    --text: #1b1b1f;
+    --muted: #6c6c74;
+    --border: #e2e2de;
+    --track: #ebebe7;
+    --accent: #2f6fed;
+    --over: #d64545;
+    --you: #1b1b1f;
+    --p0: #7c6cf0;
+    --p1: #e0913a;
+    --p2: #2f8fd6;
+    --p3: #2ea37a;
+    --wrap: #9a9aa2;
+    --qa: #c2c2c8;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #131316;
+      --surface: #1c1c20;
+      --text: #ececf0;
+      --muted: #9b9ba5;
+      --border: #2d2d33;
+      --track: #28282e;
+      --accent: #6b95ff;
+      --over: #ff6b6b;
+      --you: #ececf0;
+      --p0: #9a8cff;
+      --p1: #f0a35a;
+      --p2: #55aef0;
+      --p3: #4cc597;
+      --wrap: #7a7a84;
+      --qa: #5a5a63;
+    }
+  }
+
+  * { box-sizing: border-box; }
+  html, body { margin: 0; }
+  body {
+    background: var(--bg);
+    color: var(--text);
+    font: 15px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    -webkit-font-smoothing: antialiased;
+    overscroll-behavior: none; /* no pull-to-refresh on touch devices */
+  }
+  /* Full window width so the shortest steps still have room for their labels */
+  .wrap { padding: 28px 24px 48px; }
+
+  .card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    padding: 20px;
+    margin-bottom: 16px;
+  }
+
+  /* ---------- Top row: timer left, controls right ---------- */
+  .top { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; margin-bottom: 24px; }
+  .controls { display: flex; gap: 6px; }
+  .clock-big {
+    font-size: 64px; font-weight: 600; line-height: 1; letter-spacing: -0.03em;
+    font-variant-numeric: tabular-nums;
+  }
+  .clock-big .unit { font-size: 22px; font-weight: 500; letter-spacing: 0; color: var(--muted); margin-left: 8px; }
+  .clock-big.over { color: var(--over); }
+  .flash { animation: flash 1.2s ease-out 2; }
+  @keyframes flash {
+    0% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--pc) 60%, transparent); }
+    100% { box-shadow: 0 0 0 14px color-mix(in srgb, var(--pc) 0%, transparent); }
+  }
+
+  /* ---------- Timeline: where you are on top, colour-coded plan underneath ---------- */
+  .tl { display: grid; grid-template-columns: auto 1fr; column-gap: 12px; }
+  .tl-labels { display: flex; flex-direction: column; font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: .05em; }
+  .tl-labels span:nth-child(1) { height: 14px; line-height: 14px; }
+  .tl-labels span:nth-child(2) { height: 30px; line-height: 30px; margin-top: 8px; }
+  .tl-bars { position: relative; min-width: 0; }
+  .marker {
+    position: absolute; top: -3px; height: 58px; width: 1px; left: 0;
+    background: var(--you); opacity: .35; pointer-events: none;
+    transition: left .25s linear;
+  }
+  .marker[hidden] { display: none; }
+  .track { height: 14px; border-radius: 7px; background: var(--track); overflow: hidden; }
+  .track-fill { height: 100%; width: 0; background: var(--you); transition: width .25s linear, background .3s; }
+  .track-fill.over { background: var(--over); }
+  .plan { display: flex; height: 30px; margin-top: 8px; border-radius: 8px; overflow: hidden; }
+  .seg {
+    position: relative; height: 100%; overflow: hidden;
+    background: color-mix(in srgb, var(--pc) 28%, transparent);
+    transition: background .3s, opacity .3s;
+  }
+  .seg + .seg { border-left: 2px solid var(--surface); }
+  .seg .lbl {
+    position: absolute; inset: 0; display: flex; align-items: center; padding: 0 6px;
+    font-size: 12px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .seg.done { opacity: .55; }
+  .seg.current { background: var(--pc); }
+  .seg.current .lbl { color: var(--surface); }
+  .ticks { position: relative; height: 18px; margin-top: 6px; font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .ticks span { position: absolute; transform: translateX(-50%); white-space: nowrap; }
+  .ticks span:first-child { transform: none; }
+  .ticks span:last-child { transform: translateX(-100%); }
+
+  /* ---------- Buttons ---------- */
+  button {
+    font: inherit; font-size: 13px; font-weight: 500; cursor: pointer;
+    border-radius: 7px; padding: 4px 12px; border: 1px solid var(--border);
+    background: transparent; color: var(--muted);
+  }
+  button:hover:not(:disabled) { border-color: var(--muted); color: var(--text); }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+  button.primary { color: var(--text); min-width: 70px; }
+  button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+  /* ---------- Settings ---------- */
+  /* Compact single-line settings strip at the bottom of the card */
+  .settings {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+    margin-top: 44px; padding: 16px 0 8px; border-top: 1px solid var(--border);
+    font-size: 12px; color: var(--muted);
+  }
+  .settings[hidden] { display: none; }
+  .settings > span { margin-right: 4px; }
+  .preset { font-size: 12px; padding: 2px 10px; border-radius: 6px; }
+  .preset[aria-pressed="true"] { color: var(--text); border-color: var(--muted); }
+
+  /* ---------- Calculator (macOS-style, always dark) ---------- */
+  .calc {
+    width: 232px; background: #1c1c1e; color: #fff; border-radius: 12px; overflow: hidden;
+    box-shadow: 0 10px 30px rgba(0, 0, 0, .25), 0 0 0 1px rgba(0, 0, 0, .45);
+    user-select: none; -webkit-user-select: none;
+  }
+  .calc.floating { position: fixed; z-index: 20; }
+  .calc-bar { height: 24px; display: flex; align-items: center; gap: 7px; padding: 0 10px; cursor: grab; touch-action: none; }
+  .calc-bar i { width: 11px; height: 11px; border-radius: 50%; background: #4a4a4d; }
+  .calc-display {
+    padding: 2px 14px 6px; text-align: right; font-size: 44px; font-weight: 300; line-height: 1.15;
+    white-space: nowrap; overflow: hidden; font-variant-numeric: tabular-nums; cursor: grab; touch-action: none;
+  }
+  .floating .calc-bar:active, .floating .calc-display:active { cursor: grabbing; }
+  .calc-keys { display: grid; grid-template-columns: repeat(4, 1fr); gap: 1px; background: #1c1c1e; }
+  .calc-keys button {
+    all: unset; height: 46px; display: grid; place-items: center; cursor: pointer;
+    font: 20px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; color: #fff; background: #5b5b5e;
+  }
+  .calc-keys button:hover { color: #fff; filter: brightness(1.12); }
+  .calc-keys button:active, .calc-keys button.pressed { filter: brightness(1.35); }
+  .calc-keys .fn { background: #3f3f42; font-size: 16px; }
+  .calc-keys .op { background: #ff9f0a; font-size: 22px; }
+  .calc-keys .op.active { box-shadow: inset 0 0 0 2px #1c1c1e; filter: brightness(.88); }
+  .calc-keys .zero { grid-column: span 2; }
+
+  .toast {
+    position: fixed; left: 50%; bottom: 24px; transform: translate(-50%, 20px);
+    background: var(--text); color: var(--bg); padding: 8px 14px; border-radius: 8px;
+    font-size: 13px; opacity: 0; pointer-events: none; transition: opacity .2s, transform .2s;
+  }
+  .toast.show { opacity: 1; transform: translate(-50%, 0); }
+
+  @media (max-width: 680px) {
+    .wrap { padding: 20px 16px 32px; }
+    .top { flex-direction: column; align-items: stretch; }
+    .clock-big { font-size: 52px; }
+    .seg .lbl { font-size: 11px; padding: 0 4px; }
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <section class="card" id="mainCard">
+    <div class="top">
+      <div class="timer">
+        <div class="clock-big" id="clockBig"><span id="clock">0</span><span class="unit">min</span></div>
+      </div>
+      <div class="controls">
+        <button class="primary" id="startBtn">Start</button>
+      </div>
+    </div>
+
+    <div class="tl">
+      <div class="tl-labels"><span>You</span><span>Plan</span></div>
+      <div class="tl-bars">
+        <div class="track"><div class="track-fill" id="trackFill"></div></div>
+        <div class="plan" id="plan"></div>
+        <div class="ticks" id="ticks"></div>
+        <div class="marker" id="marker" hidden></div>
+      </div>
+    </div>
+
+    <div class="settings" id="settings" aria-label="Settings">
+      <span>Interview</span>
+      <button class="preset" data-min="30">30 min</button>
+      <button class="preset" data-min="60">60 min</button>
+    </div>
+  </section>
+
+  <div class="calc" id="calc">
+    <div class="calc-bar" id="calcBar" title="Drag to move · double-click to put back"><i></i><i></i><i></i></div>
+    <div class="calc-display" id="calcDisplay" title="Drag to move · double-click to put back">0</div>
+    <div class="calc-keys" id="calcKeys">
+      <button class="fn" data-k="clear">AC</button>
+      <button class="fn" data-k="neg">+/−</button>
+      <button class="fn" data-k="pct">%</button>
+      <button class="op" data-k="÷">÷</button>
+      <button data-k="7">7</button>
+      <button data-k="8">8</button>
+      <button data-k="9">9</button>
+      <button class="op" data-k="×">×</button>
+      <button data-k="4">4</button>
+      <button data-k="5">5</button>
+      <button data-k="6">6</button>
+      <button class="op" data-k="−">−</button>
+      <button data-k="1">1</button>
+      <button data-k="2">2</button>
+      <button data-k="3">3</button>
+      <button class="op" data-k="+">+</button>
+      <button class="zero" data-k="0">0</button>
+      <button data-k=".">.</button>
+      <button class="op" data-k="=">=</button>
+    </div>
+  </div>
+</div>
+<div class="toast" id="toast"></div>
+
+<script>
+(() => {
+  // Minutes per step, set as the latest you can still be on each step.
+  // 60: the book's maximums (Scope + Estimates 10, High Level 15, Deep Dive 25,
+  //     wrap-up 5).
+  // 30: the maximums don't fit, so each step ends at the latest point that still
+  //     leaves the book's minimums for what follows (High Level 10, Deep Dive 10,
+  //     wrap-up 3).
+  // Whatever is left of the interview after wrap-up is for your questions.
+  const PRESETS = {
+    30: [5, 2, 10, 10, 3],
+    60: [7, 3, 15, 25, 5],
+  };
+  const DEFAULT_PRESET = 60;
+  // `short` is only used on the plan line when the full name doesn't fit.
+  const STEPS = [
+    { name: 'Scope',          short: 'Scope', color: 'var(--p0)' },
+    { name: 'Estimates',      short: 'Est.',  color: 'var(--p1)' },
+    { name: 'High Level',     short: 'HL',    color: 'var(--p2)' },
+    { name: 'Deep Dive',      short: 'DD',    color: 'var(--p3)' },
+    { name: 'Wrap up',        short: 'Wrap',  color: 'var(--wrap)' },
+    { name: 'Your questions', short: 'Q&A',   color: 'var(--qa)' },
+  ];
+
+  const $ = (id) => document.getElementById(id);
+  const planEl = $('plan');
+  const ticksEl = $('ticks');
+  const startBtn = $('startBtn');
+  const presetBtns = [...document.querySelectorAll('.preset')];
+
+  // Timer state lives only in memory: nothing is persisted between page loads.
+  let running = false;
+  let started = false;
+  let startedAt = 0;   // Date.now() at last start/resume
+  let banked = 0;      // ms accumulated before the last pause
+  let lastPhase = -1;
+  let wakeLock = null;
+
+  const elapsedMs = () => banked + (running ? Date.now() - startedAt : 0);
+
+  // ---------- Build static DOM ----------
+  const segEls = STEPS.map((s) => {
+    const seg = document.createElement('div');
+    seg.className = 'seg';
+    seg.style.setProperty('--pc', s.color);
+    seg.innerHTML = `<div class="lbl">${s.name}</div>`;
+    planEl.appendChild(seg);
+    return seg;
+  });
+
+  // ---------- Config ----------
+  function buildConfig(minutes) {
+    const steps = PRESETS[minutes];
+    const questions = minutes - steps.reduce((a, b) => a + b, 0);
+    let acc = 0;
+    const phases = [...steps, questions].map((m) => {
+      const dur = m * 60000;
+      const ph = { start: acc, end: acc + dur, dur };
+      acc += dur;
+      return ph;
+    });
+    return { minutes, totalMs: minutes * 60000, phases };
+  }
+
+  let cfg = buildConfig(DEFAULT_PRESET);
+
+  function selectPreset(minutes) {
+    cfg = buildConfig(minutes);
+    presetBtns.forEach((b) => b.setAttribute('aria-pressed', String(Number(b.dataset.min) === minutes)));
+
+    segEls.forEach((seg, i) => {
+      const w = cfg.phases[i].dur / cfg.totalMs * 100;
+      seg.style.flex = `0 0 ${w}%`;
+      seg.style.display = w > 0 ? '' : 'none';
+    });
+
+    // Tick labels at each step boundary
+    ticksEl.innerHTML = '';
+    const seen = new Set();
+    [0, ...cfg.phases.map((p) => p.end)].forEach((b) => {
+      if (seen.has(b)) return;
+      seen.add(b);
+      const sp = document.createElement('span');
+      sp.style.left = (b / cfg.totalMs * 100) + '%';
+      sp.textContent = fmtMin(b);
+      ticksEl.appendChild(sp);
+    });
+
+    fitLabels();
+    render();
+  }
+
+  // Show each step's full name on the plan line, falling back to its short
+  // name when the segment is too narrow (e.g. Estimates on a small window).
+  function fitLabels() {
+    segEls.forEach((seg, i) => {
+      const lbl = seg.querySelector('.lbl');
+      lbl.textContent = STEPS[i].name;
+      if (lbl.scrollWidth > lbl.clientWidth) lbl.textContent = STEPS[i].short;
+    });
+  }
+  window.addEventListener('resize', fitLabels);
+
+  // ---------- Formatting ----------
+  const fmtMin = (ms) => String(Math.round(ms / 60000));
+  // Elapsed time counts whole minutes completed.
+  const elapsedMin = (ms) => String(Math.floor(Math.max(0, ms) / 60000));
+
+  // ---------- Rendering ----------
+  function currentPhase(elapsed) {
+    for (let i = 0; i < cfg.phases.length; i++) {
+      if (cfg.phases[i].dur > 0 && elapsed < cfg.phases[i].end) return i;
+    }
+    return STEPS.length; // overtime
+  }
+
+  function render() {
+    const elapsed = elapsedMs();
+    const idx = currentPhase(elapsed);
+    const over = idx >= STEPS.length;
+    const name = over ? 'Overtime' : STEPS[idx].name;
+
+    segEls.forEach((seg, i) => {
+      seg.classList.toggle('done', i < idx);
+      seg.classList.toggle('current', i === idx);
+    });
+
+    $('clock').textContent = elapsedMin(elapsed);
+    $('clockBig').classList.toggle('over', over);
+    $('mainCard').style.setProperty('--pc', over ? 'var(--over)' : STEPS[idx].color);
+
+    const pos = (Math.min(1, elapsed / cfg.totalMs) * 100) + '%';
+    const fill = $('trackFill');
+    fill.style.width = pos;
+    fill.classList.toggle('over', over);
+    const marker = $('marker');
+    marker.hidden = !started;
+    marker.style.left = pos;
+
+    document.title = started
+      ? `${elapsedMin(elapsed)} min · ${name}${running ? '' : ' (paused)'}`
+      : 'System Design Timer';
+
+    if (started && idx !== lastPhase) {
+      if (lastPhase !== -1 && running) onPhaseChange(name);
+      lastPhase = idx;
+    }
+  }
+
+  function onPhaseChange(name) {
+    const card = $('mainCard');
+    card.classList.remove('flash');
+    void card.offsetWidth; // restart animation
+    card.classList.add('flash');
+    toast(`Move on to: ${name}`);
+  }
+
+  // ---------- Controls ----------
+  let tickTimer = null;
+
+  // Settings are tucked away once the timer starts; reloading the page is the reset.
+  function start() {
+    if (!started) { started = true; lastPhase = -1; }
+    running = true;
+    startedAt = Date.now();
+    $('settings').hidden = true;
+    startBtn.textContent = 'Pause';
+    tickTimer = setInterval(render, 200);
+    requestWakeLock();
+    render();
+  }
+
+  function pause() {
+    banked = elapsedMs();
+    running = false;
+    clearInterval(tickTimer);
+    startBtn.textContent = 'Resume';
+    releaseWakeLock();
+    render();
+  }
+
+  const toggle = () => (running ? pause() : start());
+
+  // The timer is mouse/touch only: a click with detail === 0 came from the
+  // keyboard (Space/Enter on a focused button), so ignore it.
+  const pointerOnly = (fn) => (e) => {
+    e.currentTarget.blur();
+    if (e.detail === 0) return;
+    fn();
+  };
+  startBtn.addEventListener('click', pointerOnly(toggle));
+  presetBtns.forEach((b) => b.addEventListener('click', () => selectPreset(Number(b.dataset.min))));
+
+  // ---------- Calculator ----------
+  // Works like the macOS basic calculator: × and ÷ bind tighter than + and −,
+  // pressing an operator shows the running result, and pressing = again
+  // repeats the last operation.
+  const calc = $('calc');
+  const calcDisplay = $('calcDisplay');
+  const calcKeys = [...document.querySelectorAll('#calcKeys button')];
+  const clearKey = calcKeys.find((b) => b.dataset.k === 'clear');
+  const OPS = { '+': (a, b) => a + b, '−': (a, b) => a - b, '×': (a, b) => a * b, '÷': (a, b) => a / b };
+  const isHigh = (op) => op === '×' || op === '÷';
+  const isOp = (t) => typeof t === 'string';
+
+  let tokens = [];      // [number, op, number, op, ...]
+  let entry = null;     // number being typed, as a string
+  let value = 0;        // number shown when not typing
+  let fresh = false;    // value is the result of "="
+  let activeOp = null;  // highlighted operator key
+  let repeat = null;    // { op, operand } for repeated "="
+
+  function evaluate(list) {
+    const terms = [list[0]];
+    const ops = [];
+    for (let i = 1; i < list.length; i += 2) {
+      if (isHigh(list[i])) terms.push(OPS[list[i]](terms.pop(), list[i + 1]));
+      else { ops.push(list[i]); terms.push(list[i + 1]); }
+    }
+    return ops.reduce((acc, op, i) => OPS[op](acc, terms[i + 1]), terms[0]);
+  }
+
+  function fmtNum(n) {
+    if (!Number.isFinite(n)) return 'Error';
+    const p = Number(n.toPrecision(12));
+    const a = Math.abs(p);
+    if (a !== 0 && (a >= 1e15 || a < 1e-9)) return p.toExponential(6).replace(/\.?0+e/, 'e');
+    return p.toLocaleString('en-US', { maximumFractionDigits: 10 });
+  }
+
+  function fmtEntry(s) {
+    const neg = s.startsWith('-');
+    const [int, frac] = (neg ? s.slice(1) : s).split('.');
+    return (neg ? '-' : '') + Number(int || '0').toLocaleString('en-US') + (frac !== undefined ? '.' + frac : '');
+  }
+
+  function calcRender() {
+    calcDisplay.textContent = entry !== null ? fmtEntry(entry) : fmtNum(value);
+    clearKey.textContent = entry !== null ? 'C' : 'AC';
+    calcKeys.forEach((b) => b.classList.toggle('active', entry === null && b.dataset.k === activeOp));
+    // Shrink long numbers to fit, like macOS does
+    let size = 44;
+    calcDisplay.style.fontSize = size + 'px';
+    while (calcDisplay.scrollWidth > calcDisplay.clientWidth && size > 16) {
+      size -= 2;
+      calcDisplay.style.fontSize = size + 'px';
+    }
+  }
+
+  const currentNumber = () => (entry !== null ? Number(entry) : value);
+
+  function pressKey(k) {
+    if (/^[0-9.]$/.test(k)) {
+      if (fresh) { tokens = []; fresh = false; }
+      activeOp = null;
+      if (entry === null) entry = k === '.' ? '0.' : k;
+      else if (k === '.') { if (!entry.includes('.')) entry += '.'; }
+      else if (entry.replace(/[-.]/g, '').length < 15) {
+        entry = entry === '0' ? k : entry === '-0' ? '-' + k : entry + k;
+      }
+    } else if (k in OPS) {
+      fresh = false;
+      if (entry !== null) { tokens.push(Number(entry)); entry = null; }
+      else if (isOp(tokens[tokens.length - 1])) tokens.pop(); // switch operator
+      else if (!tokens.length) tokens.push(value);
+      // Show the result of everything that can already be worked out
+      let from = 0;
+      if (isHigh(k)) {
+        from = tokens.length - 1;
+        while (from >= 2 && isHigh(tokens[from - 1])) from -= 2;
+      }
+      value = evaluate(tokens.slice(from));
+      tokens.push(k);
+      activeOp = k;
+    } else if (k === '=') {
+      if (entry !== null) { tokens.push(Number(entry)); entry = null; }
+      if (isOp(tokens[tokens.length - 1])) tokens.push(value); // "5 × =" gives 25
+      if (tokens.length >= 3) {
+        repeat = { op: tokens[tokens.length - 2], operand: tokens[tokens.length - 1] };
+        value = evaluate(tokens);
+      } else if (repeat) {
+        value = OPS[repeat.op](tokens.length ? tokens[0] : value, repeat.operand);
+      } else if (tokens.length) {
+        value = tokens[0];
+      }
+      tokens = [];
+      fresh = true;
+      activeOp = null;
+    } else if (k === 'clear') {
+      if (entry !== null) { entry = null; value = 0; } // C: clear the current entry
+      else { tokens = []; value = 0; fresh = false; activeOp = null; repeat = null; } // AC
+    } else if (k === 'neg') {
+      const n = -currentNumber();
+      entry = Object.is(n, -0) ? '-0' : String(n);
+      fresh = false;
+    } else if (k === 'pct') {
+      entry = String(currentNumber() / 100);
+      fresh = false;
+    } else if (k === 'back') {
+      if (entry !== null) {
+        entry = entry.slice(0, -1);
+        if (entry === '' || entry === '-') { entry = null; value = 0; }
+      }
+    }
+    calcRender();
+  }
+
+  $('calcKeys').addEventListener('click', (e) => {
+    const b = e.target.closest('button');
+    if (!b) return;
+    b.blur();
+    pressKey(b.dataset.k);
+  });
+
+  // Typing works too: digits, + − * / x, Enter or =, %, Backspace, Esc.
+  const CALC_KEYS = {
+    '+': '+', '-': '−', '*': '×', 'x': '×', 'X': '×', '/': '÷',
+    'Enter': '=', '=': '=', '%': 'pct', '.': '.', ',': '.',
+    'Escape': 'clear', 'Backspace': 'back', 'Delete': 'back',
+  };
+  document.addEventListener('keydown', (e) => {
+    if (e.metaKey || e.ctrlKey || e.altKey) return;
+    const k = /^[0-9]$/.test(e.key) ? e.key : CALC_KEYS[e.key];
+    if (!k) return;
+    e.preventDefault();
+    pressKey(k);
+    const b = calcKeys.find((el) => el.dataset.k === k);
+    if (b) { b.classList.add('pressed'); setTimeout(() => b.classList.remove('pressed'), 110); }
+  });
+
+  // Drag by the top bar or the display. Until first moved it sits under the
+  // timeline; double-click puts it back there.
+  function clampCalc() {
+    if (!calc.classList.contains('floating')) return;
+    const x = Math.min(Math.max(0, parseFloat(calc.style.left)), innerWidth - calc.offsetWidth);
+    const y = Math.min(Math.max(0, parseFloat(calc.style.top)), innerHeight - calc.offsetHeight);
+    calc.style.left = x + 'px';
+    calc.style.top = y + 'px';
+  }
+  let drag = null;
+  [$('calcBar'), calcDisplay].forEach((handle) => {
+    handle.addEventListener('pointerdown', (e) => {
+      const r = calc.getBoundingClientRect();
+      calc.classList.add('floating');
+      calc.style.left = r.left + 'px';
+      calc.style.top = r.top + 'px';
+      drag = { dx: e.clientX - r.left, dy: e.clientY - r.top };
+      handle.setPointerCapture(e.pointerId);
+    });
+    handle.addEventListener('pointermove', (e) => {
+      if (!drag) return;
+      calc.style.left = (e.clientX - drag.dx) + 'px';
+      calc.style.top = (e.clientY - drag.dy) + 'px';
+      clampCalc();
+    });
+    const endDrag = () => { drag = null; };
+    handle.addEventListener('pointerup', endDrag);
+    handle.addEventListener('pointercancel', endDrag);
+    handle.addEventListener('dblclick', () => {
+      calc.classList.remove('floating');
+      calc.style.left = calc.style.top = '';
+    });
+  });
+  window.addEventListener('resize', clampCalc);
+
+  // ---------- Refresh guard ----------
+  document.addEventListener('keydown', (e) => {
+    const key = e.key.toLowerCase();
+    // Swallow reload shortcuts: F5, Ctrl/Cmd+R, Ctrl/Cmd+Shift+R
+    if (e.key === 'F5' || ((e.ctrlKey || e.metaKey) && key === 'r')) {
+      e.preventDefault();
+      toast('Refresh is disabled on this page');
+    }
+  });
+
+  // The toolbar reload button can't be disabled by a web page; the most a page
+  // can do is ask the browser to show a "Leave / Reload site?" confirmation.
+  window.addEventListener('beforeunload', (e) => {
+    e.preventDefault();
+    e.returnValue = '';
+  });
+
+  // ---------- Extras ----------
+  let toastTimer = null;
+  function toast(msg) {
+    const t = $('toast');
+    t.textContent = msg;
+    t.classList.add('show');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => t.classList.remove('show'), 2200);
+  }
+
+  // Keep the screen awake while the timer runs (where supported).
+  async function requestWakeLock() {
+    try {
+      if ('wakeLock' in navigator) wakeLock = await navigator.wakeLock.request('screen');
+    } catch (_) { wakeLock = null; }
+  }
+  function releaseWakeLock() {
+    if (wakeLock) { wakeLock.release().catch(() => {}); wakeLock = null; }
+  }
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') {
+      if (running && !wakeLock) requestWakeLock();
+      render();
+    }
+  });
+
+  selectPreset(DEFAULT_PRESET);
+})();
+</script>
+</body>
+</html>
